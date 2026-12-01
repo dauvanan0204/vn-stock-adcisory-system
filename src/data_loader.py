@@ -174,37 +174,50 @@ class VnStockDataLoader:
 
     @staticmethod
     def _fetch_ohlcv_http_fallback(symbol: str, start_date: str, end_date: str) -> pd.DataFrame:
-        """Fallback OHLCV fetcher using public DNSE/Entrade chart API."""
+        """Fallback OHLCV fetcher using VNDirect dchart API (and Entrade backup)."""
         import httpx
 
-        try:
-            start_ts = int(datetime.strptime(start_date, "%Y-%m-%d").timestamp())
-            end_ts = int((datetime.strptime(end_date, "%Y-%m-%d") + timedelta(days=1)).timestamp())
-            url = "https://services.entrade.com.vn/chart-api/v2/ohlcs/stock"
-            params = {
-                "from": start_ts,
-                "to": end_ts,
-                "symbol": symbol,
-                "resolution": "1D",
-            }
-            resp = httpx.get(url, params=params, timeout=15.0)
-            resp.raise_for_status()
-            payload = resp.json()
-            if not payload or payload.get("s") != "ok" or not payload.get("t"):
-                return pd.DataFrame()
-            return pd.DataFrame(
+        start_ts = int(datetime.strptime(start_date, "%Y-%m-%d").timestamp())
+        end_ts = int((datetime.strptime(end_date, "%Y-%m-%d") + timedelta(days=1)).timestamp())
+
+        endpoints = [
+            (
+                "https://dchart-api.vndirect.com.vn/dchart/history",
+                {"resolution": "D", "symbol": symbol, "from": start_ts, "to": end_ts},
                 {
-                    "time": pd.to_datetime(payload["t"], unit="s"),
-                    "open": payload["o"],
-                    "high": payload["h"],
-                    "low": payload["l"],
-                    "close": payload["c"],
-                    "volume": payload["v"],
-                }
-            )
-        except Exception as exc:
-            logger.warning("HTTP OHLCV fallback failed for %s: %s", symbol, exc)
-            return pd.DataFrame()
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                    "Referer": "https://dchart.vndirect.com.vn/",
+                    "Accept": "application/json",
+                },
+            ),
+            (
+                "https://services.entrade.com.vn/chart-api/v2/ohlcs/stock",
+                {"from": start_ts, "to": end_ts, "symbol": symbol, "resolution": "1D"},
+                {"User-Agent": "Mozilla/5.0"},
+            ),
+        ]
+
+        for url, params, headers in endpoints:
+            try:
+                resp = httpx.get(url, params=params, headers=headers, timeout=15.0)
+                resp.raise_for_status()
+                payload = resp.json()
+                if payload and payload.get("s") == "ok" and payload.get("t"):
+                    return pd.DataFrame(
+                        {
+                            "time": pd.to_datetime(payload["t"], unit="s"),
+                            "open": payload["o"],
+                            "high": payload["h"],
+                            "low": payload["l"],
+                            "close": payload["c"],
+                            "volume": payload["v"],
+                        }
+                    )
+            except Exception as exc:
+                logger.debug("HTTP OHLCV endpoint %s failed for %s: %s", url, symbol, exc)
+
+        logger.warning("All HTTP OHLCV fallbacks failed for %s.", symbol)
+        return pd.DataFrame()
 
     def fetch_ohlcv(self, symbol: str, start_date: str, end_date: str) -> pd.DataFrame:
         """Fetch OHLCV from vnstock with source fallback, HTTP fallback, and schema normalization."""
@@ -303,27 +316,64 @@ class VnStockDataLoader:
         except ValueError:
             return True
 
+    @staticmethod
+    def _fetch_fundamentals_http_fallback(symbol: str) -> list[dict]:
+        """Fallback fundamental fetcher using Simplize public summary API."""
+        import httpx
+
+        try:
+            url = f"https://api.simplize.vn/api/company/summary/{symbol}"
+            resp = httpx.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15.0)
+            resp.raise_for_status()
+            payload = resp.json()
+            d = payload.get("data") or {}
+            if not d:
+                return []
+
+            today = date.today()
+            quarter = (today.month - 1) // 3 + 1
+            return [
+                {
+                    "symbol": symbol,
+                    "year": today.year,
+                    "quarter": quarter,
+                    "pe": _safe_float(d.get("peRatio")),
+                    "pb": _safe_float(d.get("pbRatio")),
+                    "roe": _safe_float(d.get("roe")),
+                    "roa": _safe_float(d.get("roa")),
+                    "eps": _safe_float(d.get("epsRatio")),
+                    "revenue": None,
+                    "net_profit": None,
+                    "rev_growth_yoy": _safe_float(d.get("revenueLtmGrowth")),
+                    "profit_growth_yoy": _safe_float(d.get("netIncomeLtmGrowth")),
+                }
+            ]
+        except Exception as exc:
+            logger.warning("HTTP fundamentals fallback failed for %s: %s", symbol, exc)
+            return []
+
     def fetch_fundamentals(self, symbol: str) -> list[dict]:
         """Fetch last 8 quarters of ratios & income statement and compute YoY growth."""
+        ratio_df = pd.DataFrame()
+        income_df = pd.DataFrame()
         try:
             from vnstock import Vnstock
+
+            def _fetch_ratio(source: str) -> pd.DataFrame:
+                stock = Vnstock().stock(symbol=symbol, source=source)
+                return stock.finance.ratio(period="quarter", lang="en")
+
+            def _fetch_income(source: str) -> pd.DataFrame:
+                stock = Vnstock().stock(symbol=symbol, source=source)
+                return stock.finance.income_statement(period="quarter", lang="en")
+
+            ratio_df = _flatten_columns(self._fetch_with_source_fallback(_fetch_ratio))
+            income_df = _flatten_columns(self._fetch_with_source_fallback(_fetch_income))
         except Exception as exc:
             logger.warning("vnstock unavailable for fundamentals (%s): %s", symbol, exc)
-            return []
-
-        def _fetch_ratio(source: str) -> pd.DataFrame:
-            stock = Vnstock().stock(symbol=symbol, source=source)
-            return stock.finance.ratio(period="quarter", lang="en")
-
-        def _fetch_income(source: str) -> pd.DataFrame:
-            stock = Vnstock().stock(symbol=symbol, source=source)
-            return stock.finance.income_statement(period="quarter", lang="en")
-
-        ratio_df = _flatten_columns(self._fetch_with_source_fallback(_fetch_ratio))
-        income_df = _flatten_columns(self._fetch_with_source_fallback(_fetch_income))
 
         if ratio_df.empty and income_df.empty:
-            return []
+            return self._fetch_fundamentals_http_fallback(symbol)
 
         merged_records: dict[tuple[int, int], dict] = {}
 
