@@ -103,12 +103,12 @@ class VnStockDataLoader:
 
     def sync_stock_list(self) -> list[str]:
         """Sync VN30 and all market symbols (HOSE, HNX, UPCOM) + VNINDEX."""
-        from vnstock import Listing
-
         vn30_set: set[str] = set(VN30_FALLBACK)
         rows: list[dict] = []
 
         try:
+            from vnstock import Listing
+
             listing = Listing()
             vn30_df = self._call_with_retry(lambda: listing.symbols_by_group("VN30"))
             if vn30_df is not None and not vn30_df.empty:
@@ -118,6 +118,8 @@ class VnStockDataLoader:
             logger.warning("Could not fetch VN30 group, using fallback list: %s", exc)
 
         try:
+            from vnstock import Listing
+
             listing = Listing()
             all_df = self._call_with_retry(lambda: listing.symbols_by_exchange())
             if all_df is not None and not all_df.empty:
@@ -170,15 +172,56 @@ class VnStockDataLoader:
         logger.info("Synced %d stock records (VN30=%d).", len(rows), len(vn30_set))
         return sorted(vn30_set)
 
+    @staticmethod
+    def _fetch_ohlcv_http_fallback(symbol: str, start_date: str, end_date: str) -> pd.DataFrame:
+        """Fallback OHLCV fetcher using public DNSE/Entrade chart API."""
+        import httpx
+
+        try:
+            start_ts = int(datetime.strptime(start_date, "%Y-%m-%d").timestamp())
+            end_ts = int((datetime.strptime(end_date, "%Y-%m-%d") + timedelta(days=1)).timestamp())
+            url = "https://services.entrade.com.vn/chart-api/v2/ohlcs/stock"
+            params = {
+                "from": start_ts,
+                "to": end_ts,
+                "symbol": symbol,
+                "resolution": "1D",
+            }
+            resp = httpx.get(url, params=params, timeout=15.0)
+            resp.raise_for_status()
+            payload = resp.json()
+            if not payload or payload.get("s") != "ok" or not payload.get("t"):
+                return pd.DataFrame()
+            return pd.DataFrame(
+                {
+                    "time": pd.to_datetime(payload["t"], unit="s"),
+                    "open": payload["o"],
+                    "high": payload["h"],
+                    "low": payload["l"],
+                    "close": payload["c"],
+                    "volume": payload["v"],
+                }
+            )
+        except Exception as exc:
+            logger.warning("HTTP OHLCV fallback failed for %s: %s", symbol, exc)
+            return pd.DataFrame()
+
     def fetch_ohlcv(self, symbol: str, start_date: str, end_date: str) -> pd.DataFrame:
-        """Fetch OHLCV from vnstock3 with source fallback and schema normalization."""
-        from vnstock import Vnstock
+        """Fetch OHLCV from vnstock with source fallback, HTTP fallback, and schema normalization."""
+        raw = pd.DataFrame()
+        try:
+            from vnstock import Vnstock
 
-        def _fetch(source: str) -> pd.DataFrame:
-            stock = Vnstock().stock(symbol=symbol, source=source)
-            return stock.quote.history(start=start_date, end=end_date, interval="1D")
+            def _fetch(source: str) -> pd.DataFrame:
+                stock = Vnstock().stock(symbol=symbol, source=source)
+                return stock.quote.history(start=start_date, end=end_date, interval="1D")
 
-        raw = self._fetch_with_source_fallback(_fetch)
+            raw = self._fetch_with_source_fallback(_fetch)
+        except Exception as exc:
+            logger.warning("vnstock OHLCV unavailable for %s (%s), trying HTTP fallback.", symbol, exc)
+
+        if raw.empty:
+            raw = self._fetch_ohlcv_http_fallback(symbol, start_date, end_date)
         if raw.empty:
             return raw
 
@@ -262,7 +305,11 @@ class VnStockDataLoader:
 
     def fetch_fundamentals(self, symbol: str) -> list[dict]:
         """Fetch last 8 quarters of ratios & income statement and compute YoY growth."""
-        from vnstock import Vnstock
+        try:
+            from vnstock import Vnstock
+        except Exception as exc:
+            logger.warning("vnstock unavailable for fundamentals (%s): %s", symbol, exc)
+            return []
 
         def _fetch_ratio(source: str) -> pd.DataFrame:
             stock = Vnstock().stock(symbol=symbol, source=source)
@@ -432,3 +479,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
