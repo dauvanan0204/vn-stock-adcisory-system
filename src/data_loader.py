@@ -180,6 +180,7 @@ class VnStockDataLoader:
         start_ts = int(datetime.strptime(start_date, "%Y-%m-%d").timestamp())
         end_ts = int((datetime.strptime(end_date, "%Y-%m-%d") + timedelta(days=1)).timestamp())
 
+        entrade_path = "index" if symbol.upper() in {"VNINDEX", "HNX", "UPCOM", "VN30"} else "stock"
         endpoints = [
             (
                 "https://dchart-api.vndirect.com.vn/dchart/history",
@@ -187,13 +188,13 @@ class VnStockDataLoader:
                 {
                     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
                     "Referer": "https://dchart.vndirect.com.vn/",
-                    "Accept": "application/json",
+                    "Accept": "*/*",
                 },
             ),
             (
-                "https://services.entrade.com.vn/chart-api/v2/ohlcs/stock",
+                f"https://services.entrade.com.vn/chart-api/v2/ohlcs/{entrade_path}",
                 {"from": start_ts, "to": end_ts, "symbol": symbol, "resolution": "1D"},
-                {"User-Agent": "Mozilla/5.0"},
+                {"User-Agent": "Mozilla/5.0", "Accept": "*/*"},
             ),
         ]
 
@@ -202,7 +203,7 @@ class VnStockDataLoader:
                 resp = httpx.get(url, params=params, headers=headers, timeout=15.0)
                 resp.raise_for_status()
                 payload = resp.json()
-                if payload and payload.get("s") == "ok" and payload.get("t"):
+                if payload and payload.get("t") and payload.get("c"):
                     return pd.DataFrame(
                         {
                             "time": pd.to_datetime(payload["t"], unit="s"),
