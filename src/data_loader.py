@@ -215,7 +215,34 @@ class VnStockDataLoader:
                         }
                     )
             except Exception as exc:
-                logger.debug("HTTP OHLCV endpoint %s failed for %s: %s", url, symbol, exc)
+                logger.warning("HTTP OHLCV endpoint %s failed for %s: %s", url, symbol, exc)
+
+        # Final global fallback: Yahoo Finance (works reliably from US/Cloud IPs)
+        try:
+            yahoo_sym = "^VNINDEX.VN" if symbol.upper() == "VNINDEX" else f"{symbol.upper()}.VN"
+            y_url = f"https://query1.finance.yahoo.com/v8/finance/chart/{yahoo_sym}"
+            resp = httpx.get(
+                y_url,
+                params={"period1": start_ts, "period2": end_ts, "interval": "1d"},
+                headers={"User-Agent": "Mozilla/5.0"},
+                timeout=15.0,
+            )
+            resp.raise_for_status()
+            res = (resp.json().get("chart", {}).get("result") or [None])[0]
+            if res and res.get("timestamp"):
+                quote = res["indicators"]["quote"][0]
+                return pd.DataFrame(
+                    {
+                        "time": pd.to_datetime(res["timestamp"], unit="s"),
+                        "open": quote["open"],
+                        "high": quote["high"],
+                        "low": quote["low"],
+                        "close": quote["close"],
+                        "volume": quote["volume"],
+                    }
+                )
+        except Exception as exc:
+            logger.warning("Yahoo Finance OHLCV fallback failed for %s: %s", symbol, exc)
 
         logger.warning("All HTTP OHLCV fallbacks failed for %s.", symbol)
         return pd.DataFrame()
