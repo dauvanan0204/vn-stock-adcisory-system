@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.Python
+.venv/
+venv/
+env/
+
+# Local databases & data artifacts
+data/*.db
+data/*.sqlite
+data/*.sqlite3
+data/*.duckdb
+*.db
+*.sqlite
+
+# Secrets & environment variables
+.env
+.streamlit/secrets.toml
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+.pytest_cache/
